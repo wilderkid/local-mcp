@@ -1,43 +1,264 @@
 #!/usr/bin/env node
 /**
- * LocalMCP Web Planner - "MCP 外挂" real E2E.
+ * LocalMCP Google AI Mode Extension - real E2E.
  *
  * Loads the unpacked extension into a fresh Tabbit Browser profile, pairs it
- * with an isolated local server, enables the MCP plug-in toggle, opens Google
- * AI 模式 and sends a question with a REAL trusted click on the page's send
- * button. The content script must intercept it, inject the LocalMCP tool
- * catalog, route the localmcp_call JSON through the loopback MCP bridge, and
- * produce a final answer that contains the needle from a local file.
+ * with an isolated local server, opens Google AI 模式 and sends a `/mcp ...`
+ * question with a REAL trusted click on the page's send button. The content
+ * script activates a persistent MCP session, injects the LocalMCP tool
+ * catalog, routes the localmcp_call JSON through the loopback MCP bridge, and
+ * produces a final answer containing the needle from a local file.
  *
  * Not part of CI. Run on Windows with Tabbit Browser + the unpacked extension.
  */
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import {
-  cdpEval,
-  delay,
-  ensure,
-  findFreePort,
-  launchBrowser,
-  newPageTarget,
-  openCdpSession,
-  requestJson,
-  resolveBrowserPath,
-  startLocalServer,
-  waitForCdp,
-  waitForCondition,
-  waitForExtensionId,
-  waitForHealth,
-} from "./web-planner-file-bridge-e2e.mjs";
-
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const MCP_NEEDLE = "MCP-NEEDLE-7788";
+
+export function delay(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+export function ensure(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+export async function findFreePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      const port = typeof address === "object" && address ? address.port : 0;
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+export async function requestJson(origin, method, pathname, body) {
+  const init = { method, signal: AbortSignal.timeout(30000) };
+  if (body !== undefined) {
+    init.headers = { "content-type": "application/json" };
+    init.body = JSON.stringify(body);
+  }
+  const response = await fetch(origin + pathname, init);
+  const text = await response.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {}
+  return { status: response.status, data, text };
+}
+
+export function startLocalServer({ port, runtimeDir, secretKey }) {
+  const env = {
+    ...process.env,
+    PORT: String(port),
+    HOST: "127.0.0.1",
+    CONNECTION_MODE: "local",
+    SECRET_KEY: secretKey,
+    ALLOW_AGENTS: "1",
+    ALLOW_WRITES: "0",
+    ALLOW_SHELL: "0",
+    LOCALMCP_RUNTIME_DIR: runtimeDir,
+    LOCAL_CONTROL_ROOTS: runtimeDir,
+  };
+  const child = spawn(process.execPath, [path.join(ROOT, "src", "server.js")], {
+    cwd: runtimeDir,
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  const log = { stdout: "", stderr: "" };
+  child.stdout.on("data", chunk => {
+    log.stdout = (log.stdout + chunk).slice(-8000);
+  });
+  child.stderr.on("data", chunk => {
+    log.stderr = (log.stderr + chunk).slice(-8000);
+  });
+  return { child, log };
+}
+
+export async function waitForHealth(origin, server, timeoutMs = 30000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (server.child.exitCode !== null) {
+      throw new Error(`server exited early (${server.child.exitCode}): ${server.log.stderr.slice(-1000)}`);
+    }
+    try {
+      const response = await fetch(origin + "/health", { signal: AbortSignal.timeout(1500) });
+      if (response.ok) return;
+    } catch {}
+    await delay(200);
+  }
+  throw new Error(`server did not become healthy: ${server.log.stderr.slice(-1000)}`);
+}
+
+export function resolveBrowserPath(explicitPath) {
+  const candidates = [];
+  if (explicitPath) candidates.push(explicitPath);
+  if (process.env.TABBIT_BROWSER_PATH) candidates.push(process.env.TABBIT_BROWSER_PATH);
+  if (process.platform === "win32" && process.env.LOCALAPPDATA) {
+    const instancesDir = path.join(process.env.LOCALAPPDATA, "Tabbit", "LocalAgent", "instances");
+    try {
+      for (const name of readdirSync(instancesDir)) {
+        if (!name.endsWith(".json")) continue;
+        try {
+          const info = JSON.parse(readFileSync(path.join(instancesDir, name), "utf8"));
+          if (info?.browserPath) candidates.push(String(info.browserPath));
+        } catch {}
+      }
+    } catch {}
+  }
+  for (const candidate of candidates) {
+    if (candidate && existsSync(candidate)) return candidate;
+  }
+  throw new Error("Tabbit Browser not found. Pass --browser <path> or set TABBIT_BROWSER_PATH.");
+}
+
+export function launchBrowser({ browserPath, profileDir, cdpPort, extensionDir }) {
+  return spawn(
+    browserPath,
+    [
+      `--user-data-dir=${profileDir}`,
+      `--remote-debugging-port=${cdpPort}`,
+      `--disable-extensions-except=${extensionDir}`,
+      `--load-extension=${extensionDir}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      "about:blank",
+    ],
+    { stdio: "ignore", detached: false, windowsHide: false }
+  );
+}
+
+export async function waitForCdp(cdpPort, child, timeoutMs = 30000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (child && child.exitCode !== null) throw new Error(`browser exited early (${child.exitCode})`);
+    try {
+      const response = await fetch(`http://127.0.0.1:${cdpPort}/json/version`, { signal: AbortSignal.timeout(1000) });
+      if (response.ok) return;
+    } catch {}
+    await delay(200);
+  }
+  throw new Error("browser CDP endpoint did not become ready");
+}
+
+async function listTargets(cdpPort) {
+  const response = await fetch(`http://127.0.0.1:${cdpPort}/json`, { signal: AbortSignal.timeout(3000) });
+  return response.json();
+}
+
+export async function waitForExtensionId(cdpPort, timeoutMs = 30000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const targets = await listTargets(cdpPort);
+      const worker = targets.find(
+        item => item.type === "service_worker" && /^chrome-extension:\/\/[^/]+\/src\/background\.js/.test(item.url)
+      );
+      if (worker) return new URL(worker.url).hostname;
+    } catch {}
+    await delay(300);
+  }
+  throw new Error("extension service worker target not found");
+}
+
+export async function newPageTarget(cdpPort, url) {
+  const response = await fetch(`http://127.0.0.1:${cdpPort}/json/new?${encodeURIComponent(url)}`, {
+    method: "PUT",
+    signal: AbortSignal.timeout(10000),
+  });
+  ensure(response.ok, `could not create page target: ${response.status}`);
+  return response.json();
+}
+
+export async function openCdpSession(wsUrl) {
+  const ws = new WebSocket(wsUrl);
+  await new Promise((resolve, reject) => {
+    ws.addEventListener("open", resolve, { once: true });
+    ws.addEventListener("error", () => reject(new Error("CDP websocket failed to open")), { once: true });
+  });
+  let nextId = 0;
+  const pending = new Map();
+  const listeners = new Set();
+  ws.addEventListener("message", event => {
+    let message = null;
+    try {
+      message = JSON.parse(String(event.data));
+    } catch {
+      return;
+    }
+    if (!message.id) {
+      for (const listener of listeners) {
+        try {
+          listener(message);
+        } catch {}
+      }
+      return;
+    }
+    const entry = pending.get(message.id);
+    if (!entry) return;
+    pending.delete(message.id);
+    if (message.error) entry.reject(new Error(String(message.error.message || "CDP error")));
+    else entry.resolve(message.result);
+  });
+  return {
+    ws,
+    send(method, params = {}) {
+      return new Promise((resolve, reject) => {
+        const id = ++nextId;
+        pending.set(id, { resolve, reject });
+        ws.send(JSON.stringify({ id, method, params }));
+      });
+    },
+    close() {
+      try {
+        ws.close();
+      } catch {}
+    },
+    onEvent(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+}
+
+export async function cdpEval(session, expression) {
+  const result = await session.send("Runtime.evaluate", {
+    expression,
+    awaitPromise: true,
+    returnByValue: true,
+  });
+  if (result.exceptionDetails) {
+    throw new Error(`CDP eval failed: ${result.exceptionDetails.text || JSON.stringify(result.exceptionDetails)}`);
+  }
+  return result.result ? result.result.value : undefined;
+}
+
+export async function waitForCondition(check, timeoutMs, intervalMs = 300) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    try {
+      last = await check();
+      if (last) return last;
+    } catch (error) {
+      last = String(error?.message || error);
+    }
+    await delay(intervalMs);
+  }
+  return null;
+}
 
 export function parseCliArgs(argv = []) {
   const options = {
@@ -124,7 +345,7 @@ async function setComposerAndSend(google, question) {
       google,
       `(() => {
         const b = Array.from(document.querySelectorAll("button,[role=button]"))
-          .find(el => el.getAttribute("aria-label") === "发送" && el.offsetWidth > 0 && el.offsetHeight > 0);
+          .find(el => (el.getAttribute("aria-label") === "发送" || String(el.getAttribute("aria-label") || "").toLowerCase() === "send") && el.offsetWidth > 0 && el.offsetHeight > 0);
         if (!b) return null;
         if (b.disabled || b.getAttribute("aria-disabled") === "true") return null;
         const r = b.getBoundingClientRect();
@@ -185,7 +406,7 @@ export async function main(argv = process.argv.slice(2)) {
     const notePath = path.join(runtimeDir, "mcp-note.txt");
     report.noteChars = writeNeedleFile(notePath);
     report.notePath = notePath;
-    const question = `请用本机工具读取文件 ${notePath}，然后告诉我文件里的暗号是什么。`;
+    const question = `/mcp 请用本机工具读取文件 ${notePath}，然后告诉我文件里的暗号是什么。`;
     report.question = question;
 
     const port = await findFreePort();

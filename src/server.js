@@ -1,6 +1,5 @@
 import "./core/require-node24.js";
 import { createServer } from "node:http";
-import { readFile, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { acceptCutover, releasePreviousListener } from "./core/backend-cutover.js";
 import path from "node:path";
@@ -22,18 +21,13 @@ import { createToolRegistry } from "./tools/registry.js";
 import { createLanDiscovery } from "./peers/lan-discovery.js";
 import { createPeerStore } from "./peers/store.js";
 import {
-  broadcastWebPlannerMessage,
-  broadcastWebPlannerRunResult,
+  broadcastWebPlannerToolsChanged,
   handleWebPlannerRequest,
   handleWebPlannerUpgrade,
+  initWebPlannerPairing,
+  revokeAllWebPlannerTokens,
 } from "./bridge/web-planner/http.js";
-import { createWebPlannerOrchestrator } from "./bridge/web-planner/orchestrator.js";
-import { createWebPlannerFileBridge, FILE_BRIDGE_LIMITS } from "./bridge/web-planner/file-bridge.js";
-import { createWebPlannerMcpBridge } from "./bridge/web-planner/mcp-bridge.js";
-import { parseEngineAliasMap } from "./bridge/web-planner/executor.js";
-import { createWebPlannerToolBridge, WEB_PLANNER_TOOL_AUTH } from "./bridge/web-planner/tool-bridge.js";
-import { createWebPlannerE2EStub } from "./bridge/web-planner/e2e-stub.js";
-import { createWebPlannerDelegateWatcher } from "./bridge/web-planner/delegate-watcher.js";
+import { createWebPlannerMcpBridge, WEB_PLANNER_TOOL_AUTH } from "./bridge/web-planner/mcp-bridge.js";
 
 const config = createRuntimeConfig();
 const audit = createAuditLogger({ auditDir: config.state.auditDir });
@@ -192,6 +186,8 @@ function writeSseNotification(res, method, params = undefined) {
   res.write(`event: message\ndata: ${JSON.stringify(msg)}\n\n`);
 }
 
+let webPlannerMcpBridge = null;
+
 function broadcastToolsListChanged() {
   let sent = 0;
   for (const client of mcpSseClients) {
@@ -203,6 +199,12 @@ function broadcastToolsListChanged() {
     } catch {
       mcpSseClients.delete(client);
     }
+  }
+  if (webPlannerMcpBridge) {
+    try {
+      const { toolsHash } = webPlannerMcpBridge.listTools({ includeWrites: true });
+      broadcastWebPlannerToolsChanged(toolsHash);
+    } catch {}
   }
   return sent;
 }
@@ -384,59 +386,16 @@ const registry = createToolRegistry({
 });
 peerGateway.attach({ registry, uiRouter, transportAdapter: peerTransport, lanDiscovery });
 
-const webPlannerToolBridge = createWebPlannerToolBridge({
-  callTool: (name, args) =>
-    registry.callTool({ params: { name, arguments: args } }, WEB_PLANNER_TOOL_AUTH),
-});
-const webPlannerE2EStub =
-  String(process.env.LOCALMCP_WEB_PLANNER_E2E_STUB || "").trim() === "1" && config.state.connectionMode === "local"
-    ? createWebPlannerE2EStub()
-    : null;
-const webPlannerEngineByAlias = parseEngineAliasMap(process.env.LOCALMCP_WEB_PLANNER_ENGINE_MAP);
-let webPlannerOrchestrator = null;
-const webPlannerDelegateWatcher = createWebPlannerDelegateWatcher({
-  getAgentTask: taskId => webPlannerToolBridge.getAgentTask(taskId),
-  completeDelegate: (runId, result) => webPlannerOrchestrator.completeDelegate(runId, result),
-  getRunStatus: runId => webPlannerOrchestrator?.getRun(runId)?.status || "",
-  onSettled: result => broadcastWebPlannerRunResult(result),
-});
-webPlannerOrchestrator = createWebPlannerOrchestrator({
-  dispatchAgent: webPlannerE2EStub ? webPlannerE2EStub.dispatchAgent : webPlannerToolBridge.dispatchAgent,
-  cancelAgent: webPlannerE2EStub ? webPlannerE2EStub.cancelAgent : webPlannerToolBridge.cancelAgent,
-  onDelegateTask: webPlannerE2EStub ? null : task => webPlannerDelegateWatcher.watch(task),
-  defaultEngineByAlias: webPlannerEngineByAlias,
-});
-const webPlannerFileLimitOverrides = {};
-const webPlannerFileMaxReplyChars = Number(process.env.LOCALMCP_WEB_PLANNER_FILE_MAX_REPLY_CHARS);
-if (Number.isFinite(webPlannerFileMaxReplyChars) && webPlannerFileMaxReplyChars > 0) {
-  webPlannerFileLimitOverrides.maxReplyChars = Math.floor(webPlannerFileMaxReplyChars);
-}
-const webPlannerFileMaxAttempts = Number(process.env.LOCALMCP_WEB_PLANNER_FILE_MAX_ATTEMPTS);
-if (Number.isFinite(webPlannerFileMaxAttempts) && webPlannerFileMaxAttempts > 0) {
-  webPlannerFileLimitOverrides.maxAttempts = Math.floor(webPlannerFileMaxAttempts);
-}
-const webPlannerFileBridge = createWebPlannerFileBridge({
-  readTextFile: async filePath => {
-    const resolved = await config.resolveAllowedPath(filePath, { mustExist: true, accessMode: "read" });
-    const info = await stat(resolved);
-    if (!info.isFile()) throw new Error("not a regular file");
-    if (info.size > 8 * 1024 * 1024) throw new Error(`file is too large (${info.size} bytes, max 8 MiB)`);
-    const text = await readFile(resolved, "utf8");
-    return { path: resolved, name: path.basename(resolved), size: info.size, text };
-  },
-  writeTextFile: async (filePath, text) => {
-    const resolved = await config.resolveAllowedPath(filePath, { mustExist: false, accessMode: "write" });
-    await writeFile(resolved, String(text), "utf8");
-    return { path: resolved };
-  },
-  broadcast: message => broadcastWebPlannerMessage(message),
-  limits: { ...FILE_BRIDGE_LIMITS, ...webPlannerFileLimitOverrides },
-});
-const webPlannerMcpBridge = createWebPlannerMcpBridge({
+const webPlannerSpillDir = path.join(config.state.artifactDir, "web-planner-mcp");
+initWebPlannerPairing({ storePath: path.join(webPlannerSpillDir, "pairing-tokens.json") });
+config.onSecretRotated?.(() => revokeAllWebPlannerTokens());
+
+webPlannerMcpBridge = createWebPlannerMcpBridge({
   descriptorsFor: () => registry.descriptorsFor(WEB_PLANNER_TOOL_AUTH),
   callTool: (name, args) =>
     registry.callTool({ params: { name, arguments: args } }, WEB_PLANNER_TOOL_AUTH),
-  spillDir: path.join(config.state.artifactDir, "web-planner-mcp"),
+  getInstructions: () => registry.getInstructions(),
+  spillDir: webPlannerSpillDir,
 });
 
 const SERVER_SECURITY_HEADERS = {
@@ -754,12 +713,13 @@ async function route(req, res) {
   }
 
   if (url.pathname.startsWith("/api/web-planner/")) {
+    const boundPort = Number(httpServer.address()?.port) || Number(config.state.port) || 0;
+    const localOrigin = boundPort > 0 ? `http://127.0.0.1:${boundPort}` : "";
     if (
       await handleWebPlannerRequest(req, res, url, {
         auth,
-        orchestrator: webPlannerOrchestrator,
-        fileBridge: webPlannerFileBridge,
         mcpBridge: webPlannerMcpBridge,
+        localOrigin,
       })
     )
       return;
@@ -1063,7 +1023,7 @@ httpServer.on("upgrade", (req, socket, head) => {
     return;
   }
   if (url.pathname === "/api/web-planner/ws") {
-    handleWebPlannerUpgrade(req, socket, head, url, { auth, orchestrator: webPlannerOrchestrator, fileBridge: webPlannerFileBridge });
+    handleWebPlannerUpgrade(req, socket, head, url, { auth });
     return;
   }
   if (url.pathname === "/api/ui/ws" || /^\/api\/peers\/[^/]+\/ui\/ws$/.test(url.pathname)) {

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "LocalMCP Web Planner",
-  "version": "0.1.1",
-  "description": "Bridge between Google AI Mode pages and the LocalMCP Web Planner endpoint.",
+  "name": "LocalMCP Google AI Mode",
+  "version": "0.2.2",
+  "description": "Mount LocalMCP tools into Google Search AI Mode over loopback.",
   "minimum_chrome_version": "116",
   "permissions": ["storage", "alarms"],
   "host_permissions": [
@@ -16,7 +16,7 @@
     "type": "module"
   },
   "action": {
-    "default_title": "LocalMCP Web Planner",
+    "default_title": "LocalMCP Google AI Mode",
     "default_popup": "src/popup.html"
   },
   "content_scripts": [

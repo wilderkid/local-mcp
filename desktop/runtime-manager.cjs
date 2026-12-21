@@ -11185,12 +11185,9 @@ class RuntimeManager extends EventEmitter {
       "/api/web-planner/pair/issue",
       "/api/web-planner/status",
       "/api/web-planner/mcp/status",
-      "/api/web-planner/file-runs",
-      "/api/web-planner/file-runs/stop-all",
     ]);
-    const allowedPathPatterns = [/^\/api\/web-planner\/file-runs\/[A-Za-z0-9_-]+\/(?:retry|stop)$/];
     const cleanPath = String(pathname || "").trim();
-    if (!allowedPaths.has(cleanPath) && !allowedPathPatterns.some(pattern => pattern.test(cleanPath))) {
+    if (!allowedPaths.has(cleanPath)) {
       return { ok: false, error: "Unsupported workbench API path" };
     }
     const cleanMethod = ["GET", "POST", "PUT"].includes(String(method || "GET").toUpperCase())

@@ -12,6 +12,7 @@ test("web planner extension manifest stays MV3 and least-privilege", () => {
   assert.equal(manifest.manifest_version, 3);
   assert.ok(Array.isArray(manifest.permissions));
   assert.ok(manifest.permissions.includes("storage"));
+  assert.ok(manifest.permissions.includes("alarms"));
   assert.ok(!manifest.permissions.includes("tabs"));
   assert.ok(!manifest.permissions.includes("scripting"));
 
@@ -21,6 +22,38 @@ test("web planner extension manifest stays MV3 and least-privilege", () => {
   assert.ok(hosts.includes("http://127.0.0.1/*"));
   assert.ok(!hosts.includes("<all_urls>"));
   assert.ok(!hosts.includes("*://*/*"));
+});
+
+test("web planner extension keeps exact permissions and exposes a read-only version marker", () => {
+  assert.deepEqual(manifest.permissions, ["storage", "alarms"]);
+  assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
+  assert.equal(manifest.version, "0.2.2");
+
+  const popupHtml = readFileSync(path.join(extensionDir, "src", "popup.html"), "utf8");
+  const popupSource = readFileSync(path.join(extensionDir, "src", "popup.js"), "utf8");
+  for (const id of [
+    "endpoint",
+    "code",
+    "pair",
+    "connect",
+    "disconnect",
+    "status",
+    "connPill",
+    "mcpEnabled",
+    "mcpAutoStart",
+    "mcpWrites",
+    "mcpStatus",
+    "mcpRefresh",
+    "mcpResetSession",
+    "mcpToolList",
+    "extVersion",
+  ]) {
+    assert.match(popupHtml, new RegExp(`id="${id}"`), `missing popup id: ${id}`);
+  }
+  assert.match(popupSource, /getManifest/);
+  assert.match(popupSource, /extVersion/);
+  assert.ok(popupHtml.includes(`v${manifest.version}`));
+  assert.ok(popupHtml.includes("v0.2.2"));
 });
 
 test("web planner extension content scripts cover the AI Mode iframe", () => {
@@ -41,90 +74,67 @@ test("web planner extension content scripts cover the AI Mode iframe", () => {
   }
 });
 
-test("web planner extension skeleton has no eval and targets only the local bridge path", () => {
+test("web planner extension has no eval, targets only loopback, and removes obsolete planner/file-bridge code", () => {
   const background = readFileSync(path.join(extensionDir, "src/background.js"), "utf8");
   const content = readFileSync(path.join(extensionDir, "src/content/google-ai-mode.js"), "utf8");
   const popup = readFileSync(path.join(extensionDir, "src/popup.js"), "utf8");
+  const popupHtml = readFileSync(path.join(extensionDir, "src/popup.html"), "utf8");
 
   for (const source of [background, content, popup]) {
     assert.doesNotMatch(source, /\beval\s*\(|\bnew\s+Function\s*\(/);
+    assert.doesNotMatch(source, /file-runs|start-file-run|file-prompt|start-run|planner-reply/);
   }
+  assert.doesNotMatch(popupHtml, /id="(?:goal|start|fileInputPath|fileOutputPath|filePrompt|startFile)"/);
+
   assert.match(background, /\/api\/web-planner\/ws/);
   assert.match(background, /\/api\/web-planner\/pair\/redeem/);
   assert.match(background, /web-planner:pair/);
   assert.match(background, /web-planner:state/);
+  assert.match(background, /web-planner:tools-changed/);
   assert.match(content, /__localMcpWebPlanner/);
   assert.match(content, /getState/);
   assert.match(content, /web-planner:state/);
   assert.match(content, /port\.onMessage\.addListener/);
-  assert.match(content, /web-planner:file-prompt/);
-  assert.match(content, /web-planner:file-reply/);
-  assert.match(background, /web-planner:file-reply/);
   assert.match(popup, /web-planner:connect/);
   assert.match(popup, /web-planner:pair/);
   assert.doesNotMatch(popup, /\/api\/web-planner\/pair\/redeem/);
 });
 
-test("web planner extension popup exposes the goal entry that starts a run", () => {
-  const popupHtml = readFileSync(path.join(extensionDir, "src", "popup.html"), "utf8");
-  const popupSource = readFileSync(path.join(extensionDir, "src", "popup.js"), "utf8");
-  assert.match(popupHtml, /id="goal"/);
-  assert.match(popupHtml, /id="start"/);
-  assert.match(popupSource, /web-planner:start-run/);
-  assert.match(popupSource, /runStatus/);
-});
-
-test("web planner extension popup exposes the local file bridge entry", () => {
-  const popupHtml = readFileSync(path.join(extensionDir, "src", "popup.html"), "utf8");
-  const popupSource = readFileSync(path.join(extensionDir, "src", "popup.js"), "utf8");
-  const background = readFileSync(path.join(extensionDir, "src", "background.js"), "utf8");
-  assert.match(popupHtml, /id="fileInputPath"/);
-  assert.match(popupHtml, /id="fileOutputPath"/);
-  assert.match(popupHtml, /id="filePrompt"/);
-  assert.match(popupHtml, /id="startFile"/);
-  assert.match(popupHtml, /id="fileStatus"/);
-  assert.match(popupHtml, /id="retryFile"/);
-  assert.match(popupHtml, /id="stopFile"/);
-  assert.match(popupHtml, /id="stopAllFile"/);
-  assert.match(popupSource, /web-planner:start-file-run/);
-  assert.match(popupSource, /web-planner:retry-file-run/);
-  assert.match(popupSource, /web-planner:stop-file-run/);
-  assert.match(popupSource, /web-planner:stop-all-file-runs/);
-  assert.match(popupSource, /web-planner:file-state/);
-  assert.match(popupSource, /web-planner:file-run-ack/);
-  assert.match(background, /web-planner:start-file-run/);
-  assert.match(background, /web-planner:create-file-run/);
-  assert.match(background, /web-planner:retry-file-run/);
-  assert.match(background, /web-planner:stop-file-run/);
-  assert.match(background, /web-planner:stop-all-file-runs/);
-  assert.match(background, /\/api\/web-planner\/file-runs\/\$\{encodeURIComponent\(cleanRunId\)\}\/\$\{action\}/);
-  assert.match(background, /\/api\/web-planner\/file-runs\/stop-all/);
-});
-
-test("web planner extension popup exposes the Google AI Mode MCP plug-in toggle", () => {
+test("web planner extension exposes streamlined MCP controls and persistent session protocol", () => {
   const popupHtml = readFileSync(path.join(extensionDir, "src", "popup.html"), "utf8");
   const popupSource = readFileSync(path.join(extensionDir, "src", "popup.js"), "utf8");
   const background = readFileSync(path.join(extensionDir, "src", "background.js"), "utf8");
   const content = readFileSync(path.join(extensionDir, "src", "content", "google-ai-mode.js"), "utf8");
 
   assert.match(popupHtml, /id="mcpEnabled"/);
+  assert.match(popupHtml, /id="mcpAutoStart"/);
   assert.match(popupHtml, /id="mcpWrites"/);
   assert.match(popupHtml, /id="mcpStatus"/);
   assert.match(popupHtml, /id="mcpRefresh"/);
+  assert.match(popupHtml, /id="mcpResetSession"/);
+  assert.match(popupHtml, /id="mcpToolList"/);
   assert.match(popupSource, /webPlannerMcpEnabled/);
+  assert.match(popupSource, /webPlannerMcpAutoStart/);
   assert.match(popupSource, /webPlannerMcpWrites/);
   assert.match(popupSource, /web-planner:mcp-status/);
+  assert.match(popupSource, /web-planner:mcp-clear-session/);
 
   assert.match(background, /\/api\/web-planner\/mcp\/tools/);
   assert.match(background, /\/api\/web-planner\/mcp\/call/);
   assert.match(background, /\/api\/web-planner\/mcp\/status/);
+  assert.match(background, /\/api\/web-planner\/mcp\/session\/clear/);
   assert.match(background, /web-planner:mcp-tools/);
   assert.match(background, /web-planner:mcp-call/);
+  assert.match(background, /web-planner:mcp-clear-session/);
 
   assert.match(content, /localmcp_call/);
+  assert.match(content, /parseMcpCommand/);
   assert.match(content, /web-planner:mcp-tools/);
   assert.match(content, /web-planner:mcp-call/);
+  assert.match(content, /web-planner:mcp-clear-session/);
   assert.match(content, /MCP_MAX_TOOL_ROUNDS/);
   assert.match(content, /MCP_MAX_PROMPT_CHARS/);
   assert.match(content, /data-lmcp-mcp-bar/);
+  assert.match(content, /data-lmcp-mcp-toggle/);
+  assert.match(content, /data-lmcp-mcp-reset/);
 });

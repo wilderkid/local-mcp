@@ -3,45 +3,285 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>LocalMCP Web Planner</title>
+    <title>LocalMCP · Google AI 模式</title>
     <style>
-      body { margin: 0; padding: 12px; width: 320px; font: 14px/1.4 system-ui, sans-serif; }
-      label { display: block; margin-top: 8px; }
-      input, textarea { box-sizing: border-box; width: 100%; padding: 6px; margin-top: 4px; }
-      input[type="checkbox"] { width: auto; margin-right: 6px; }
-      button { margin-top: 10px; padding: 6px 12px; }
-      #status { margin-top: 8px; white-space: pre-wrap; }
-      #runStatus { margin-top: 8px; white-space: pre-wrap; }
+      :root {
+        color-scheme: dark;
+        --bg: #11100c;
+        --panel: #1a1711;
+        --panel-2: #221e16;
+        --border: #332c20;
+        --text: #f3ead3;
+        --muted: #a69c84;
+        --gold: #dfb053;
+        --gold-fg: #16130d;
+        --ok: #5ecb82;
+        --err: #e56b6f;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        padding: 12px;
+        width: 344px;
+        background: var(--bg);
+        color: var(--text);
+        font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+      }
+      .head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 10px;
+      }
+      .brand {
+        font-size: 14px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        color: var(--gold);
+      }
+      .head-meta {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .ext-version {
+        font-size: 13px;
+        color: var(--muted);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        white-space: nowrap;
+      }
+      .pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 3px 8px;
+        border-radius: 3px;
+        border: 1px solid var(--border);
+        background: var(--panel);
+        font-size: 13px;
+        color: var(--muted);
+        white-space: nowrap;
+      }
+      .pill::before {
+        content: "";
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--muted);
+      }
+      .pill[data-state="connected"] {
+        border-color: var(--ok);
+        color: var(--ok);
+      }
+      .pill[data-state="connected"]::before {
+        background: var(--ok);
+      }
+      .pill[data-state="error"] {
+        border-color: var(--err);
+        color: var(--err);
+      }
+      .pill[data-state="error"]::before {
+        background: var(--err);
+      }
+      .card {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 3px;
+        padding: 10px;
+        margin-bottom: 10px;
+      }
+      .card-title {
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--gold);
+        margin: 0 0 8px;
+        letter-spacing: 0.02em;
+      }
+      .field {
+        display: block;
+        margin-bottom: 8px;
+      }
+      .field-label {
+        display: block;
+        font-size: 13px;
+        color: var(--muted);
+        margin-bottom: 4px;
+      }
+      input[type="url"],
+      input[type="text"],
+      input[inputmode="numeric"] {
+        width: 100%;
+        padding: 6px 8px;
+        border-radius: 3px;
+        border: 1px solid var(--border);
+        background: var(--panel-2);
+        color: var(--text);
+        font: 13px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+      input:focus {
+        outline: 1px solid var(--gold);
+        border-color: var(--gold);
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .row > input {
+        flex: 1 1 auto;
+        min-width: 0;
+      }
+      button {
+        padding: 6px 10px;
+        border-radius: 3px;
+        border: 1px solid var(--border);
+        background: var(--panel-2);
+        color: var(--text);
+        font: 13px/1.25 system-ui, sans-serif;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      button:hover:not(:disabled) {
+        border-color: var(--gold);
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+      button.primary {
+        background: var(--gold);
+        border-color: var(--gold);
+        color: var(--gold-fg);
+        font-weight: 600;
+      }
+      .status-line {
+        margin-top: 8px;
+        font-size: 13px;
+        color: var(--muted);
+        word-break: break-word;
+      }
+      .toggle {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+        margin: 7px 0;
+        cursor: pointer;
+      }
+      .toggle input {
+        margin-top: 3px;
+        accent-color: var(--gold);
+      }
+      .actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 8px;
+      }
+      details {
+        margin-top: 8px;
+        border-top: 1px solid var(--border);
+        padding-top: 8px;
+      }
+      summary {
+        cursor: pointer;
+        color: var(--muted);
+        font-size: 13px;
+      }
+      .tool-list {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        margin-top: 6px;
+        max-height: 120px;
+        overflow-y: auto;
+      }
+      .tool-chip {
+        padding: 2px 6px;
+        border-radius: 2px;
+        border: 1px solid var(--border);
+        background: var(--panel-2);
+        font: 13px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
+        color: var(--text);
+      }
+      .tool-chip[data-write="true"] {
+        border-color: var(--gold);
+        color: var(--gold);
+      }
+      .tip {
+        font-size: 13px;
+        color: var(--muted);
+        padding: 6px 8px;
+        border-radius: 3px;
+        background: var(--panel);
+        border: 1px solid var(--border);
+      }
+      .tip code {
+        color: var(--gold);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
     </style>
   </head>
   <body>
-    <strong>LocalMCP Web Planner</strong>
-    <label>LocalMCP 地址 <input id="endpoint" type="url" value="http://127.0.0.1:20549" /></label>
-    <label>配对码（6 位） <input id="code" inputmode="numeric" maxlength="6" autocomplete="off" /></label>
-    <button id="pair" type="button">兑换配对码并连接</button>
-    <button id="connect" type="button">重新连接</button>
-    <button id="disconnect" type="button">断开</button>
-    <div id="status">未连接</div>
-    <hr />
-    <strong>Google AI 模式 MCP 外挂</strong>
-    <label><input id="mcpEnabled" type="checkbox" /> 在 Google AI 模式页面启用 MCP 外挂</label>
-    <label><input id="mcpWrites" type="checkbox" /> 允许写操作工具（write_file / run_shell 等）</label>
-    <div id="mcpStatus">未开启</div>
-    <button id="mcpRefresh" type="button">刷新工具清单</button>
-    <hr />
-    <label>规划目标 <textarea id="goal" rows="3" placeholder="例如：确认 package.json 的 name 字段"></textarea></label>
-    <button id="start" type="button">开始规划</button>
-    <div id="runStatus">尚未发起任务</div>
-    <hr />
-    <strong>本地文件桥</strong>
-    <label>输入文件路径 <input id="fileInputPath" type="text" placeholder="例如：D:\notes\report.txt" autocomplete="off" /></label>
-    <label>输出文件路径（可选） <input id="fileOutputPath" type="text" placeholder="留空则不写回本地文件" autocomplete="off" /></label>
-    <label>文件指令 <textarea id="filePrompt" rows="2" placeholder="例如：总结这份文件"></textarea></label>
-    <button id="startFile" type="button">发送文件</button>
-    <div id="fileStatus">尚未发送文件</div>
-    <button id="stopAllFile" type="button" hidden>停止全部</button>
-    <button id="stopFile" type="button" hidden>停止</button>
-    <button id="retryFile" type="button" hidden>重试</button>
+    <div class="head">
+      <span class="brand">LocalMCP · Google AI</span>
+      <span class="head-meta">
+        <span id="extVersion" class="ext-version" title="扩展版本">v0.2.2</span>
+        <span id="connPill" class="pill" data-state="disconnected">未连接</span>
+      </span>
+    </div>
+
+    <section class="card">
+      <h2 class="card-title">本机连接与配对</h2>
+      <label class="field">
+        <span class="field-label">LocalMCP 地址</span>
+        <input id="endpoint" type="url" value="http://127.0.0.1:20549" />
+      </label>
+      <label class="field">
+        <span class="field-label">6 位配对码</span>
+        <div class="row">
+          <input id="code" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="LocalMCP 设置页生成" />
+          <button id="pair" class="primary" type="button">配对</button>
+        </div>
+      </label>
+      <div class="actions">
+        <button id="connect" type="button">重新连接</button>
+        <button id="disconnect" type="button">断开</button>
+      </div>
+      <div id="status" class="status-line">未连接</div>
+    </section>
+
+    <section class="card">
+      <h2 class="card-title">MCP 会话控制</h2>
+      <label class="toggle">
+        <input id="mcpEnabled" type="checkbox" />
+        <span>启用 Google AI 模式 MCP 桥接</span>
+      </label>
+      <label class="toggle">
+        <input id="mcpAutoStart" type="checkbox" />
+        <span>打开页面自动进入 MCP 会话（无需 /mcp）</span>
+      </label>
+      <label class="toggle">
+        <input id="mcpWrites" type="checkbox" />
+        <span>允许写操作工具（write_file / run_shell 等）</span>
+      </label>
+      <div id="mcpStatus" class="status-line">未开启</div>
+      <div class="actions">
+        <button id="mcpRefresh" type="button">刷新工具</button>
+        <button id="mcpResetSession" type="button">清空会话记忆</button>
+      </div>
+      <details id="mcpToolsDetails">
+        <summary>查看已挂载工具</summary>
+        <div id="mcpToolList" class="tool-list"></div>
+      </details>
+    </section>
+
+    <div class="tip">
+      首条消息发 <code>/mcp</code> 进入持续会话，后续对话无需重复触发；<code>/mcp off</code> 退出，<code>/mcp reset</code> 重置记忆。
+    </div>
+
     <script src="popup.js"></script>
   </body>
 </html>

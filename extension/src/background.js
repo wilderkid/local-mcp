@@ -1,26 +1,36 @@
 /**
- * LocalMCP Web Planner - MV3 service worker.
+ * LocalMCP Google AI Mode - MV3 service worker.
  *
- * Owns pairing-code redemption, token storage and the loopback WebSocket.
- * The popup and content scripts only talk to this worker over extension
- * messaging; they never touch the token themselves.
+ * Owns pairing-code redemption, persistent token storage, the loopback
+ * WebSocket (with keepalive heartbeat and self-healing reconnects), and
+ * loopback HTTP calls to LocalMCP's /api/web-planner/mcp/* endpoints.
+ * The popup and content scripts talk only through extension messaging;
+ * pairing tokens never leave chrome.storage.local.
  */
 
 const DEFAULT_ENDPOINT = "http://127.0.0.1:20549";
 const PORT_NAME = "localmcp-web-planner";
 const ALARM_NAME = "web-planner-reconnect";
-const STORAGE_KEYS = { endpoint: "webPlannerEndpoint", token: "webPlannerToken" };
-const MAX_RECONNECT_ATTEMPTS = 5;
+const STORAGE_KEYS = {
+  endpoint: "webPlannerEndpoint",
+  token: "webPlannerToken",
+  mcpEnabled: "webPlannerMcpEnabled",
+  mcpAutoStart: "webPlannerMcpAutoStart",
+  mcpWrites: "webPlannerMcpWrites",
+};
+const MAX_RECONNECT_ATTEMPTS = 8;
+const HEARTBEAT_INTERVAL_MS = 25000;
+const EXTENSION_VERSION = chrome.runtime?.getManifest?.()?.version || "0.0.0";
 
 let socket = null;
 let phase = "disconnected"; // disconnected | connecting | connected | error
 let lastError = "";
 let reconnectAttempt = 0;
 let reconnectTimer = null;
+let heartbeatTimer = null;
+let lastPongAt = 0;
 let manualDisconnect = false;
 const ports = new Set();
-const promptCache = new Map();
-const filePromptCache = new Map();
 
 function getStateSnapshot() {
   return { connected: phase === "connected", phase, lastError, reconnectAttempt };
@@ -48,29 +58,6 @@ function broadcast(message) {
 
 function broadcastState() {
   broadcast(stateMessage());
-}
-
-function rememberPromptMessage(message) {
-  if (!message || message.type !== "web-planner:prompt") return;
-  const runId = String(message.runId || "");
-  if (!runId || typeof message.prompt !== "string" || !message.prompt) return;
-  promptCache.set(runId, message);
-  while (promptCache.size > 20) promptCache.delete(promptCache.keys().next().value);
-}
-
-function rememberFilePromptMessage(message) {
-  if (!message || message.type !== "web-planner:file-prompt") return;
-  const runId = String(message.runId || "");
-  if (!runId) return;
-  filePromptCache.set(runId, message);
-  while (filePromptCache.size > 5) filePromptCache.delete(filePromptCache.keys().next().value);
-}
-
-function relayPlannerReply(message) {
-  const runId = String(message?.runId || "");
-  const text = typeof message?.text === "string" ? message.text : "";
-  if (!runId || !text.trim()) return { ok: false, error: "invalid_reply" };
-  return sendWsMessage({ type: "web-planner:reply", runId, text });
 }
 
 function sendWsMessage(payload) {
@@ -120,6 +107,24 @@ function clearReconnectTimer() {
   }
 }
 
+function clearHeartbeatTimer() {
+  if (heartbeatTimer) {
+    clearTimeout(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+}
+
+function scheduleHeartbeat() {
+  clearHeartbeatTimer();
+  if (!socket || socket.readyState !== 1) return;
+  heartbeatTimer = setTimeout(() => {
+    heartbeatTimer = null;
+    if (!socket || socket.readyState !== 1) return;
+    sendWsMessage({ type: "ping", at: Date.now() });
+    scheduleHeartbeat();
+  }, HEARTBEAT_INTERVAL_MS);
+}
+
 function scheduleReconnect() {
   if (manualDisconnect || reconnectTimer) return;
   if (reconnectAttempt >= MAX_RECONNECT_ATTEMPTS) {
@@ -158,6 +163,7 @@ async function connect() {
   }
 
   clearReconnectTimer();
+  clearHeartbeatTimer();
   manualDisconnect = false;
   phase = "connecting";
   lastError = "";
@@ -179,7 +185,9 @@ async function connect() {
     phase = "connected";
     lastError = "";
     reconnectAttempt = 0;
+    lastPongAt = Date.now();
     broadcastState();
+    scheduleHeartbeat();
   });
   ws.addEventListener("message", event => {
     if (socket !== ws) return;
@@ -189,17 +197,29 @@ async function connect() {
     } catch {
       return;
     }
-    rememberPromptMessage(message);
-    rememberFilePromptMessage(message);
-    if (message?.type === "web-planner:run-state") promptCache.delete(String(message.runId || ""));
-    if (message?.type === "web-planner:file-state") filePromptCache.delete(String(message.runId || ""));
+    if (message?.type === "pong") {
+      lastPongAt = Date.now();
+      return;
+    }
+    if (message?.type === "web-planner:tools-changed") {
+      broadcast({
+        type: "web-planner:tools-changed",
+        toolsHash: String(message.toolsHash || ""),
+        at: Number(message.at) || Date.now(),
+      });
+    }
     broadcast({ type: "web-planner:server-message", message });
-    if (message?.type === "web-planner:prompt") broadcast(message);
   });
-  ws.addEventListener("close", () => {
+  ws.addEventListener("close", event => {
     if (socket !== ws) return;
+    clearHeartbeatTimer();
     socket = null;
     phase = "disconnected";
+    if (Number(event?.code) === 4001) {
+      lastError = "token_revoked";
+      broadcastState();
+      return;
+    }
     broadcastState();
     scheduleReconnect();
   });
@@ -214,6 +234,7 @@ async function connect() {
 function disconnect() {
   manualDisconnect = true;
   clearReconnectTimer();
+  clearHeartbeatTimer();
   const ws = socket;
   socket = null;
   if (ws) {
@@ -266,6 +287,7 @@ async function pairWithCode(endpoint, code) {
     socket = null;
   }
   clearReconnectTimer();
+  clearHeartbeatTimer();
   reconnectAttempt = 0;
   await connect();
   return {
@@ -275,75 +297,15 @@ async function pairWithCode(endpoint, code) {
   };
 }
 
-async function requestFileRunAction(runId, action) {
-  const cleanRunId = String(runId || "").trim();
-  if (!cleanRunId) return { ok: false, error: "run_id_required" };
-  const { endpoint } = await loadSettings();
-  const cleanEndpoint = normalizeEndpoint(endpoint);
-  if (!cleanEndpoint) return { ok: false, error: "endpoint_invalid" };
-
-  let response = null;
-  try {
-    response = await fetch(
-      `${cleanEndpoint}/api/web-planner/file-runs/${encodeURIComponent(cleanRunId)}/${action}`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: "{}",
-        cache: "no-store",
-      }
-    );
-  } catch {
-    return { ok: false, error: "fetch_failed" };
-  }
-
-  let result = null;
-  try {
-    result = await response.json();
-  } catch {}
-  if (!response.ok || !result?.ok) {
-    return {
-      ok: false,
-      error: String(result?.errorCode || result?.error || "retry_failed"),
-      state: result?.state || null,
-    };
-  }
-  return { ok: true, state: result?.state || null };
-}
-
-function retryFileRun(runId) {
-  return requestFileRunAction(runId, "retry");
-}
-
-function stopFileRun(runId) {
-  return requestFileRunAction(runId, "stop");
-}
-
-async function stopAllFileRuns() {
-  const { endpoint } = await loadSettings();
-  const cleanEndpoint = normalizeEndpoint(endpoint);
-  if (!cleanEndpoint) return { ok: false, error: "endpoint_invalid" };
-
-  let response = null;
-  try {
-    response = await fetch(`${cleanEndpoint}/api/web-planner/file-runs/stop-all`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: "{}",
-      cache: "no-store",
-    });
-  } catch {
-    return { ok: false, error: "fetch_failed" };
-  }
-
-  let result = null;
-  try {
-    result = await response.json();
-  } catch {}
-  if (!response.ok || !result?.ok) {
-    return { ok: false, error: String(result?.errorCode || result?.error || "stop_all_failed") };
-  }
-  return { ok: true, stopped: Array.isArray(result?.stopped) ? result.stopped.map(String) : [] };
+function maybeHealSocketAfterHttpSuccess() {
+  if (manualDisconnect || phase === "connected" || phase === "connecting") return;
+  loadSettings()
+    .then(({ token }) => {
+      if (!token || manualDisconnect || phase === "connected" || phase === "connecting") return;
+      reconnectAttempt = 0;
+      void connect();
+    })
+    .catch(() => {});
 }
 
 async function requestWebPlannerJson(pathname, init = {}) {
@@ -365,24 +327,32 @@ async function requestWebPlannerJson(pathname, init = {}) {
   if (!response.ok || !result?.ok) {
     return { ok: false, error: String(result?.error || "mcp_request_failed"), status: response.status };
   }
+  maybeHealSocketAfterHttpSuccess();
   return result;
 }
 
 async function readMcpWritePolicy() {
   try {
-    const stored = await chrome.storage.local.get({ webPlannerMcpWrites: false });
-    return Boolean(stored.webPlannerMcpWrites);
+    const stored = await chrome.storage.local.get({ [STORAGE_KEYS.mcpWrites]: false });
+    return Boolean(stored[STORAGE_KEYS.mcpWrites]);
   } catch {
     return false;
   }
 }
 
-async function getMcpTools() {
+async function getMcpTools(sessionId = "", clientVersion = "") {
   const allowWrites = await readMcpWritePolicy();
-  return requestWebPlannerJson(`/api/web-planner/mcp/tools${allowWrites ? "?writes=1" : ""}`);
+  const params = new URLSearchParams();
+  if (allowWrites) params.set("writes", "1");
+  const cleanSessionId = String(sessionId || "").trim();
+  if (cleanSessionId) params.set("sessionId", cleanSessionId);
+  const cleanClientVersion = String(clientVersion || "").trim() || EXTENSION_VERSION;
+  if (cleanClientVersion) params.set("cv", cleanClientVersion);
+  const query = params.toString();
+  return requestWebPlannerJson(`/api/web-planner/mcp/tools${query ? `?${query}` : ""}`);
 }
 
-async function callMcpTool(name, args) {
+async function callMcpTool(name, args, sessionId = "") {
   const cleanName = String(name || "").trim();
   if (!cleanName) return { ok: false, error: "tool_name_required" };
   const cleanArgs = args === undefined || args === null ? {} : args;
@@ -390,15 +360,45 @@ async function callMcpTool(name, args) {
     return { ok: false, error: "arguments_must_be_object" };
   }
   const allowWrites = await readMcpWritePolicy();
+  const cleanSessionId = String(sessionId || "").trim();
   return requestWebPlannerJson("/api/web-planner/mcp/call", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ name: cleanName, arguments: cleanArgs, allowWrites }),
+    body: JSON.stringify({
+      name: cleanName,
+      arguments: cleanArgs,
+      allowWrites,
+      ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
+    }),
+  });
+}
+
+async function clearMcpSession(sessionId = "") {
+  const cleanSessionId = String(sessionId || "").trim();
+  return requestWebPlannerJson("/api/web-planner/mcp/session/clear", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(cleanSessionId ? { sessionId: cleanSessionId } : {}),
   });
 }
 
 async function getMcpStatus() {
   return requestWebPlannerJson("/api/web-planner/mcp/status");
+}
+
+async function reportMcpEvent(event) {
+  const source = event && typeof event === "object" && !Array.isArray(event) ? event : {};
+  const payload = { ...source };
+  if (!String(payload.clientVersion || "").trim()) payload.clientVersion = EXTENSION_VERSION;
+  try {
+    return await requestWebPlannerJson("/api/web-planner/mcp/event", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    return { ok: false, error: "report_failed" };
+  }
 }
 
 chrome.runtime.onConnect.addListener(port => {
@@ -414,8 +414,6 @@ chrome.runtime.onConnect.addListener(port => {
   });
   try {
     port.postMessage(stateMessage());
-    for (const promptMessage of promptCache.values()) port.postMessage(promptMessage);
-    for (const filePromptMessage of filePromptCache.values()) port.postMessage(filePromptMessage);
   } catch {}
 });
 
@@ -425,6 +423,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
   if (message?.type === "web-planner:connect") {
+    reconnectAttempt = 0;
     connect().then(sendResponse);
     return true;
   }
@@ -433,88 +432,28 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return false;
   }
   if (message?.type === "web-planner:get-state") {
-    sendResponse({ ok: true, ...getStateSnapshot() });
+    sendResponse({ ok: true, ...getStateSnapshot(), lastPongAt });
     return false;
-  }
-  if (message?.type === "web-planner:planner-reply") {
-    sendResponse(relayPlannerReply(message));
-    return false;
-  }
-  if (message?.type === "web-planner:file-reply") {
-    const runId = String(message.runId || "");
-    if (!runId) {
-      sendResponse({ ok: false, error: "invalid_reply" });
-      return false;
-    }
-    sendResponse(
-      sendWsMessage({
-        type: "web-planner:file-reply",
-        runId,
-        ok: message.ok !== false,
-        text: typeof message.text === "string" ? message.text : "",
-        error: typeof message.error === "string" ? message.error : "",
-      })
-    );
-    return false;
-  }
-  if (message?.type === "web-planner:start-run") {
-    const goal = String(message.goal || "").trim();
-    if (!goal) {
-      sendResponse({ ok: false, error: "goal_required" });
-      return false;
-    }
-    sendResponse(sendWsMessage({ type: "web-planner:create-run", goal, maxRounds: message.maxRounds }));
-    return false;
-  }
-  if (message?.type === "web-planner:start-file-run") {
-    const prompt = String(message.prompt || "").trim();
-    const inputPath = String(message.inputPath || "").trim();
-    const outputPath = String(message.outputPath || "").trim();
-    if (!prompt) {
-      sendResponse({ ok: false, error: "prompt_required" });
-      return false;
-    }
-    if (!inputPath) {
-      sendResponse({ ok: false, error: "input_path_required" });
-      return false;
-    }
-    sendResponse(sendWsMessage({ type: "web-planner:create-file-run", prompt, inputPath, outputPath }));
-    return false;
-  }
-  if (message?.type === "web-planner:retry-file-run") {
-    retryFileRun(message.runId).then(sendResponse);
-    return true;
-  }
-  if (message?.type === "web-planner:stop-file-run") {
-    stopFileRun(message.runId).then(sendResponse);
-    return true;
-  }
-  if (message?.type === "web-planner:stop-all-file-runs") {
-    stopAllFileRuns().then(sendResponse);
-    return true;
   }
   if (message?.type === "web-planner:mcp-tools") {
-    getMcpTools().then(sendResponse);
+    getMcpTools(message.sessionId, message.clientVersion).then(sendResponse);
     return true;
   }
   if (message?.type === "web-planner:mcp-call") {
-    callMcpTool(message.name, message.arguments).then(sendResponse);
+    callMcpTool(message.name, message.arguments, message.sessionId).then(sendResponse);
+    return true;
+  }
+  if (message?.type === "web-planner:mcp-clear-session") {
+    clearMcpSession(message.sessionId).then(sendResponse);
     return true;
   }
   if (message?.type === "web-planner:mcp-status") {
     getMcpStatus().then(sendResponse);
     return true;
   }
-  if (message?.type === "web-planner:inject-file-failure") {
-    const count = Math.max(0, Math.floor(Number(message.count) || 0));
-    for (const port of ports) {
-      try {
-        port.postMessage({ type: "web-planner:inject-file-failure", count });
-      } catch {}
-    }
-    sendRuntimeMessage({ type: "web-planner:inject-file-failure", count });
-    sendResponse({ ok: true, count });
-    return false;
+  if (message?.type === "web-planner:mcp-event") {
+    reportMcpEvent(message.event).then(sendResponse);
+    return true;
   }
   return false;
 });
@@ -522,7 +461,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm?.name !== ALARM_NAME) return;
   if (manualDisconnect) return;
-  if (phase === "connected" || phase === "connecting") return;
+  if (phase === "connected" && socket && socket.readyState === 1) {
+    sendWsMessage({ type: "ping", at: Date.now() });
+    return;
+  }
+  if (phase === "connecting") return;
+  reconnectAttempt = 0;
   void connect();
 });
 

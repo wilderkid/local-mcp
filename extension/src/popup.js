@@ -1,29 +1,26 @@
 const endpointInput = document.getElementById("endpoint");
 const codeInput = document.getElementById("code");
 const statusNode = document.getElementById("status");
+const connPill = document.getElementById("connPill");
 const pairButton = document.getElementById("pair");
 const connectButton = document.getElementById("connect");
 const disconnectButton = document.getElementById("disconnect");
-const goalInput = document.getElementById("goal");
-const startButton = document.getElementById("start");
-const runStatusNode = document.getElementById("runStatus");
-const fileInputPath = document.getElementById("fileInputPath");
-const fileOutputPath = document.getElementById("fileOutputPath");
-const filePromptInput = document.getElementById("filePrompt");
-const startFileButton = document.getElementById("startFile");
-const fileStatusNode = document.getElementById("fileStatus");
-const stopFileButton = document.getElementById("stopFile");
-const retryFileButton = document.getElementById("retryFile");
-const stopAllFileButton = document.getElementById("stopAllFile");
 const mcpEnabledInput = document.getElementById("mcpEnabled");
+const mcpAutoStartInput = document.getElementById("mcpAutoStart");
 const mcpWritesInput = document.getElementById("mcpWrites");
 const mcpStatusNode = document.getElementById("mcpStatus");
 const mcpRefreshButton = document.getElementById("mcpRefresh");
-let currentFileRunId = "";
-let currentFileRunStatus = "";
-const awaitingFileRunIds = new Set();
+const mcpResetSessionButton = document.getElementById("mcpResetSession");
+const mcpToolListNode = document.getElementById("mcpToolList");
+const extVersionNode = document.getElementById("extVersion");
 
-const STORAGE_KEYS = { endpoint: "webPlannerEndpoint", token: "webPlannerToken" };
+const STORAGE_KEYS = {
+  endpoint: "webPlannerEndpoint",
+  token: "webPlannerToken",
+  mcpEnabled: "webPlannerMcpEnabled",
+  mcpAutoStart: "webPlannerMcpAutoStart",
+  mcpWrites: "webPlannerMcpWrites",
+};
 
 const ERROR_TEXT = {
   code_invalid: "请输入 6 位配对码",
@@ -34,40 +31,104 @@ const ERROR_TEXT = {
   loopback_only: "只能连接本机 LocalMCP",
   redeem_failed: "配对失败，请重试",
   not_paired: "未配对：请先输入 6 位配对码",
+  token_revoked: "配对凭证已失效，请重新配对",
   socket_error: "WebSocket 连接失败",
   reconnect_failed: "连接失败，请检查 LocalMCP 是否在运行",
 };
 
 function setStatus(text) {
-  statusNode.textContent = text;
+  if (statusNode) statusNode.textContent = text;
 }
 
-function setRunStatus(text) {
-  runStatusNode.textContent = text;
-}
-
-function setFileStatus(text) {
-  fileStatusNode.textContent = text;
+function renderExtensionVersion() {
+  if (!extVersionNode) return;
+  try {
+    const version = String(chrome.runtime.getManifest().version || "").trim();
+    if (version) extVersionNode.textContent = `v${version}`;
+  } catch {}
 }
 
 function setMcpStatus(text) {
   if (mcpStatusNode) mcpStatusNode.textContent = text;
 }
 
+function errorText(code) {
+  return ERROR_TEXT[code] || `操作失败：${code || "unknown"}`;
+}
+
+function describeState(state) {
+  if (!state) return { text: "未连接", pill: "未连接", state: "disconnected" };
+  if (state.connected || state.phase === "connected") {
+    return { text: "已连接本机 LocalMCP", pill: "已连接", state: "connected" };
+  }
+  if (state.phase === "connecting") {
+    return { text: "正在连接…", pill: "连接中", state: "disconnected" };
+  }
+  if (state.phase === "error") {
+    return { text: errorText(state.lastError || "unknown"), pill: "异常", state: "error" };
+  }
+  if (state.lastError === "not_paired" || state.lastError === "token_revoked") {
+    return { text: errorText(state.lastError), pill: "未配对", state: "disconnected" };
+  }
+  if (Number(state.reconnectAttempt) > 0) {
+    return { text: "连接已断开，正在重连…", pill: "重连中", state: "disconnected" };
+  }
+  return { text: "未连接", pill: "未连接", state: "disconnected" };
+}
+
+function applyState(state) {
+  const info = describeState(state);
+  setStatus(info.text);
+  if (connPill) {
+    connPill.textContent = info.pill;
+    connPill.setAttribute("data-state", info.state);
+  }
+}
+
+function renderToolList(tools) {
+  if (!mcpToolListNode) return;
+  mcpToolListNode.textContent = "";
+  const list = Array.isArray(tools) ? tools : [];
+  if (!list.length) {
+    const empty = document.createElement("span");
+    empty.className = "status-line";
+    empty.textContent = "暂无已挂载工具";
+    mcpToolListNode.appendChild(empty);
+    return;
+  }
+  for (const tool of list) {
+    const chip = document.createElement("span");
+    chip.className = "tool-chip";
+    chip.setAttribute("data-write", tool.readOnly ? "false" : "true");
+    chip.textContent = String(tool.name || "");
+    if (tool.description) chip.title = String(tool.description);
+    mcpToolListNode.appendChild(chip);
+  }
+}
+
 async function refreshMcpStatus() {
   if (!mcpEnabledInput?.checked) {
-    setMcpStatus("未开启");
+    setMcpStatus("桥接已暂停");
+    renderToolList([]);
     return;
   }
   try {
-    const result = await chrome.runtime.sendMessage({ type: "web-planner:mcp-status" });
-    if (!result?.ok) {
-      setMcpStatus(`未连接 LocalMCP：${result?.error || "unknown"}`);
+    const [statusResult, toolsResult] = await Promise.all([
+      chrome.runtime.sendMessage({ type: "web-planner:mcp-status" }),
+      chrome.runtime.sendMessage({ type: "web-planner:mcp-tools" }),
+    ]);
+    if (!statusResult?.ok) {
+      setMcpStatus(`未连接 LocalMCP：${errorText(statusResult?.error || "unknown")}`);
+      renderToolList([]);
       return;
     }
-    setMcpStatus(
-      `已挂载 ${Number(result.readOnlyToolCount) || 0} 个只读工具（共 ${Number(result.totalToolCount) || 0} 个）`
-    );
+    const mounted = toolsResult?.ok ? Number(toolsResult.count) || 0 : Number(statusResult.readOnlyToolCount) || 0;
+    const total = Number(statusResult.totalToolCount) || 0;
+    const sessions = Number(statusResult.activeSessions) || 0;
+    const modeLabel = mcpWritesInput?.checked ? "含写操作" : "只读";
+    const sessionText = sessions > 0 ? ` · ${sessions} 个活跃会话` : "";
+    setMcpStatus(`已挂载 ${mounted}/${total} 个工具（${modeLabel}）${sessionText}`);
+    renderToolList(toolsResult?.ok ? toolsResult.tools : []);
   } catch (error) {
     setMcpStatus(`读取状态失败：${error?.message || error}`);
   }
@@ -76,62 +137,15 @@ async function refreshMcpStatus() {
 async function loadMcpSettings() {
   try {
     const stored = await chrome.storage.local.get({
-      webPlannerMcpEnabled: false,
-      webPlannerMcpWrites: false,
+      [STORAGE_KEYS.mcpEnabled]: true,
+      [STORAGE_KEYS.mcpAutoStart]: false,
+      [STORAGE_KEYS.mcpWrites]: false,
     });
-    if (mcpEnabledInput) mcpEnabledInput.checked = Boolean(stored.webPlannerMcpEnabled);
-    if (mcpWritesInput) mcpWritesInput.checked = Boolean(stored.webPlannerMcpWrites);
+    if (mcpEnabledInput) mcpEnabledInput.checked = Boolean(stored[STORAGE_KEYS.mcpEnabled]);
+    if (mcpAutoStartInput) mcpAutoStartInput.checked = Boolean(stored[STORAGE_KEYS.mcpAutoStart]);
+    if (mcpWritesInput) mcpWritesInput.checked = Boolean(stored[STORAGE_KEYS.mcpWrites]);
     await refreshMcpStatus();
   } catch {}
-}
-
-if (mcpEnabledInput) {
-  mcpEnabledInput.addEventListener("change", async () => {
-    await chrome.storage.local.set({ webPlannerMcpEnabled: Boolean(mcpEnabledInput.checked) });
-    setMcpStatus(mcpEnabledInput.checked ? "已开启，正在读取工具清单…" : "未开启");
-    await refreshMcpStatus();
-  });
-}
-if (mcpWritesInput) {
-  mcpWritesInput.addEventListener("change", async () => {
-    await chrome.storage.local.set({ webPlannerMcpWrites: Boolean(mcpWritesInput.checked) });
-    await refreshMcpStatus();
-  });
-}
-if (mcpRefreshButton) {
-  mcpRefreshButton.addEventListener("click", () => void refreshMcpStatus());
-}
-
-function applyFileRunState(state) {
-  if (!state || typeof state !== "object") return;
-  const stateRunId = String(state.runId || "");
-  if (stateRunId) currentFileRunId = stateRunId;
-  currentFileRunStatus = String(state.status || "");
-  if (stateRunId) {
-    if (currentFileRunStatus === "awaiting_reply") awaitingFileRunIds.add(stateRunId);
-    else awaitingFileRunIds.delete(stateRunId);
-  }
-  stopFileButton.hidden = currentFileRunStatus !== "awaiting_reply";
-  retryFileButton.hidden = !(currentFileRunStatus === "failed" || currentFileRunStatus === "stopped");
-  stopAllFileButton.hidden = awaitingFileRunIds.size === 0;
-}
-
-function errorText(code) {
-  return ERROR_TEXT[code] || `配对失败：${code || "unknown"}`;
-}
-
-function describeState(state) {
-  if (!state) return "未连接";
-  if (state.connected || state.phase === "connected") return "已连接";
-  if (state.phase === "connecting") return "正在连接…";
-  if (state.phase === "error") return errorText(state.lastError || "unknown");
-  if (state.lastError === "not_paired") return "未配对：请先输入 6 位配对码";
-  if (Number(state.reconnectAttempt) > 0) return "连接已断开，正在重连…";
-  return "未连接";
-}
-
-function applyState(state) {
-  setStatus(describeState(state));
 }
 
 async function loadSettings() {
@@ -139,10 +153,53 @@ async function loadSettings() {
     [STORAGE_KEYS.endpoint]: "http://127.0.0.1:20549",
     [STORAGE_KEYS.token]: "",
   });
-  endpointInput.value = stored[STORAGE_KEYS.endpoint];
+  if (endpointInput) endpointInput.value = stored[STORAGE_KEYS.endpoint];
 }
 
-pairButton.addEventListener("click", async () => {
+if (mcpEnabledInput) {
+  mcpEnabledInput.addEventListener("change", async () => {
+    await chrome.storage.local.set({ [STORAGE_KEYS.mcpEnabled]: Boolean(mcpEnabledInput.checked) });
+    setMcpStatus(mcpEnabledInput.checked ? "已开启，正在读取工具清单…" : "桥接已暂停");
+    await refreshMcpStatus();
+  });
+}
+
+if (mcpAutoStartInput) {
+  mcpAutoStartInput.addEventListener("change", async () => {
+    await chrome.storage.local.set({ [STORAGE_KEYS.mcpAutoStart]: Boolean(mcpAutoStartInput.checked) });
+  });
+}
+
+if (mcpWritesInput) {
+  mcpWritesInput.addEventListener("change", async () => {
+    await chrome.storage.local.set({ [STORAGE_KEYS.mcpWrites]: Boolean(mcpWritesInput.checked) });
+    await refreshMcpStatus();
+  });
+}
+
+if (mcpRefreshButton) {
+  mcpRefreshButton.addEventListener("click", () => void refreshMcpStatus());
+}
+
+if (mcpResetSessionButton) {
+  mcpResetSessionButton.addEventListener("click", async () => {
+    mcpResetSessionButton.disabled = true;
+    try {
+      const result = await chrome.runtime.sendMessage({ type: "web-planner:mcp-clear-session" });
+      if (!result?.ok) {
+        setMcpStatus(`清空失败：${errorText(result?.error || "unknown")}`);
+        return;
+      }
+      await refreshMcpStatus();
+    } catch (error) {
+      setMcpStatus(`清空失败：${error?.message || error}`);
+    } finally {
+      mcpResetSessionButton.disabled = false;
+    }
+  });
+}
+
+pairButton?.addEventListener("click", async () => {
   const endpoint = endpointInput.value.trim().replace(/\/+$/, "");
   const code = codeInput.value.trim();
   if (!/^\d{6}$/.test(code)) {
@@ -157,13 +214,14 @@ pairButton.addEventListener("click", async () => {
       return;
     }
     codeInput.value = "";
-    setStatus("配对成功，正在连接…");
+    applyState(result);
+    await refreshMcpStatus();
   } catch (error) {
     setStatus(`配对失败：${error?.message || error}`);
   }
 });
 
-connectButton.addEventListener("click", async () => {
+connectButton?.addEventListener("click", async () => {
   try {
     await chrome.storage.local.set({
       [STORAGE_KEYS.endpoint]: endpointInput.value.trim().replace(/\/+$/, ""),
@@ -171,12 +229,13 @@ connectButton.addEventListener("click", async () => {
     const result = await chrome.runtime.sendMessage({ type: "web-planner:connect" });
     if (result?.ok) applyState(result);
     else setStatus(errorText(result?.error));
+    await refreshMcpStatus();
   } catch (error) {
     setStatus(`连接失败：${error?.message || error}`);
   }
 });
 
-disconnectButton.addEventListener("click", async () => {
+disconnectButton?.addEventListener("click", async () => {
   try {
     const result = await chrome.runtime.sendMessage({ type: "web-planner:disconnect" });
     applyState(result || { connected: false, phase: "disconnected" });
@@ -185,178 +244,14 @@ disconnectButton.addEventListener("click", async () => {
   }
 });
 
-startButton.addEventListener("click", async () => {
-  const goal = goalInput.value.trim();
-  if (!goal) {
-    setRunStatus("请输入规划目标");
-    return;
-  }
-  setRunStatus("正在发起…");
-  try {
-    const result = await chrome.runtime.sendMessage({ type: "web-planner:start-run", goal });
-    if (!result?.ok) {
-      setRunStatus(`发起失败：${result?.error || "unknown"}`);
-      return;
-    }
-    goalInput.value = "";
-    setRunStatus("已发起，等待 Google AI 模式页面接手…");
-  } catch (error) {
-    setRunStatus(`发起失败：${error?.message || error}`);
-  }
-});
-
-startFileButton.addEventListener("click", async () => {
-  const inputPath = fileInputPath.value.trim();
-  const prompt = filePromptInput.value.trim();
-  if (!inputPath) {
-    setFileStatus("请输入本地文件路径");
-    return;
-  }
-  if (!prompt) {
-    setFileStatus("请输入文件指令");
-    return;
-  }
-  setFileStatus("正在发送…");
-  try {
-    const result = await chrome.runtime.sendMessage({
-      type: "web-planner:start-file-run",
-      prompt,
-      inputPath,
-      outputPath: fileOutputPath.value.trim(),
-    });
-    if (!result?.ok) {
-      setFileStatus(`发送失败：${result?.error || "unknown"}`);
-      return;
-    }
-    setFileStatus("已发起，等待 Google AI 模式页面接手…");
-  } catch (error) {
-    setFileStatus(`发送失败：${error?.message || error}`);
-  }
-});
-
-retryFileButton.addEventListener("click", async () => {
-  if (!currentFileRunId) {
-    setFileStatus("没有可重试的文件任务");
-    return;
-  }
-  retryFileButton.disabled = true;
-  setFileStatus("正在重试…");
-  try {
-    const result = await chrome.runtime.sendMessage({
-      type: "web-planner:retry-file-run",
-      runId: currentFileRunId,
-    });
-    if (!result?.ok) {
-      setFileStatus(`重试失败：${result?.error || "unknown"}`);
-      return;
-    }
-    if (result.state) applyFileRunState(result.state);
-    setFileStatus("已重新发送，等待网页回答…");
-  } catch (error) {
-    setFileStatus(`重试失败：${error?.message || error}`);
-  } finally {
-    retryFileButton.disabled = false;
-  }
-});
-
-stopFileButton.addEventListener("click", async () => {
-  if (!currentFileRunId) {
-    setFileStatus("没有可停止的文件任务");
-    return;
-  }
-  stopFileButton.disabled = true;
-  setFileStatus("正在停止…");
-  try {
-    const result = await chrome.runtime.sendMessage({
-      type: "web-planner:stop-file-run",
-      runId: currentFileRunId,
-    });
-    if (!result?.ok) {
-      setFileStatus(`停止失败：${result?.error || "unknown"}`);
-      return;
-    }
-    if (result.state) applyFileRunState(result.state);
-    setFileStatus("已停止");
-  } catch (error) {
-    setFileStatus(`停止失败：${error?.message || error}`);
-  } finally {
-    stopFileButton.disabled = false;
-  }
-});
-
-stopAllFileButton.addEventListener("click", async () => {
-  stopAllFileButton.disabled = true;
-  setFileStatus("正在停止全部…");
-  try {
-    const result = await chrome.runtime.sendMessage({ type: "web-planner:stop-all-file-runs" });
-    if (!result?.ok) {
-      setFileStatus(`停止全部失败：${result?.error || "unknown"}`);
-      return;
-    }
-    const count = Array.isArray(result.stopped) ? result.stopped.length : 0;
-    setFileStatus(count ? `已停止 ${count} 个文件任务` : "没有正在等待的文件任务");
-  } catch (error) {
-    setFileStatus(`停止全部失败：${error?.message || error}`);
-  } finally {
-    stopAllFileButton.disabled = false;
-  }
-});
-
-function applyPlannerMessage(message) {
-  if (!message || typeof message !== "object") return;
-  if (message.type === "web-planner:prompt") {
-    setRunStatus(`第 ${Number(message.round) || 1} 轮：prompt 已推送给页面`);
-    return;
-  }
-  if (message.type === "web-planner:run-state") {
-    const labels = {
-      awaiting_plan: "等待网页规划",
-      executing: "本地 agent 执行中…",
-      awaiting_user: "等待用户回答",
-      done: "已完成",
-      stopped: "已停止",
-    };
-    const label = labels[message.status] || message.status || "未知状态";
-    setRunStatus(message.summary ? `${label}：${message.summary}` : label);
-    return;
-  }
-  if (message.type === "web-planner:file-run-ack") {
-    if (message.ok) {
-      if (message.state) {
-        applyFileRunState({ ...message.state, runId: message.state.runId || message.runId });
-      }
-      setFileStatus(
-        `已创建文件任务：${Number(message.state?.chunkCount) || 0} 个切片，等待网页回答…`
-      );
-    } else {
-      setFileStatus(`发送失败：${message.errorCode || message.error || "unknown"}`);
-    }
-    return;
-  }
-  if (message.type === "web-planner:file-state") {
-    applyFileRunState(message);
-    if (message.status === "awaiting_reply") {
-      setFileStatus("等待网页回答…");
-    } else if (message.status === "done") {
-      const suffix = message.outputPath ? `，已写入 ${message.outputPath}` : "";
-      if (message.truncated) {
-        setFileStatus(
-          `已完成（已截断）：回复 ${Number(message.replyChars) || 0}/${Number(message.replyRawChars) || 0} 字${suffix}`
-        );
-      } else {
-        setFileStatus(`已完成：回复 ${Number(message.replyChars) || 0} 字${suffix}`);
-      }
-    } else if (message.status === "failed") {
-      setFileStatus(`失败：${message.error || "unknown"}`);
-    } else if (message.status === "stopped") {
-      setFileStatus("已停止");
-    }
-  }
-}
-
 chrome.runtime.onMessage.addListener(message => {
-  if (message?.type === "web-planner:state") applyState(message);
-  if (message?.type === "web-planner:server-message") applyPlannerMessage(message.message);
+  if (message?.type === "web-planner:state") {
+    applyState(message);
+    if (message.connected) void refreshMcpStatus();
+  }
+  if (message?.type === "web-planner:tools-changed") {
+    void refreshMcpStatus();
+  }
 });
 
 loadSettings().then(async () => {
@@ -365,4 +260,5 @@ loadSettings().then(async () => {
     if (state) applyState(state);
   } catch {}
 });
+renderExtensionVersion();
 void loadMcpSettings();
